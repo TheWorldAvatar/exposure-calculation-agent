@@ -1,15 +1,11 @@
 # class to store business start/end dates and opening hours
 from datetime import date, datetime
 from zoneinfo import ZoneInfo
-from twa import agentlogging
 from shapely import wkt
 from shapely.strtree import STRtree
 
 from agent.objects.schedule import RegularSchedule, AdHocSchedule
 from agent.objects.trip import Trip
-
-logger = agentlogging.get_logger('dev')
-
 
 class BusinessEstablishment():
     def __init__(self, iri, wkt_string):
@@ -66,8 +62,6 @@ class BusinessEstablishment():
 
     def business_exists(self, lowerbound_time: datetime, upperbound_time: datetime):
         if not self.start_and_end:
-            logger.info(
-                f"<{self.iri}> has no business start/end, assumed to exist")
             return True
         for start, end in self.start_and_end:
             if isinstance(start, datetime) and isinstance(end, datetime):
@@ -83,8 +77,6 @@ class BusinessEstablishment():
         if lowerbound_time.date() in self.ad_hoc_schedule_dict:
             schedules = [self.ad_hoc_schedule_dict[lowerbound_time.date()]]
         elif not self.regular_schedule_dict:
-            logger.info(
-                f"<{self.iri}> has no regular schedules, assumed to be open at all times")
             return True
         elif lowerbound_time.isoweekday() not in self.regular_schedule_dict:
             # there is no schedule for the day
@@ -105,8 +97,6 @@ class BusinessEstablishment():
         if lowerbound_time.date() in self.ad_hoc_schedule_dict:
             schedules = [self.ad_hoc_schedule_dict[lowerbound_time.date()]]
         elif not self.regular_schedule_dict:
-            logger.info(
-                f"<{self.iri}> has no regular schedules, assumed to be open at all times")
             return True
         elif lowerbound_time.isoweekday() not in self.regular_schedule_dict:
             # there is no schedule for the day
@@ -138,8 +128,6 @@ class BusinessEstablishment():
         exposed = False
 
         if all(matched_time.date() not in self.ad_hoc_schedule_dict for matched_time in matched_time_list) and not self.regular_schedule_dict:
-            logger.info(
-                f"<{self.iri}> has no regular schedules and matching ad hoc schedules, assumed to be open at all times")
             exposed = True
 
         for matched_time in matched_time_list:

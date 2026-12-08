@@ -1,5 +1,9 @@
 # Changelog
 
+## 2.7.0
+
+- Added `MatchedVectorFeatureAttribute` for matching points to nearby features across a range of years and retrieving an attribute for a selected output year.
+
 ## 2.6.1
 
 - Changed single, bulk, and Timeline calculation requests to return HTTP 202 with a job ID for background processing. Clients must poll for completion instead of receiving results directly from the POST request.
