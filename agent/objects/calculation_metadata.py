@@ -1,4 +1,5 @@
 import json
+import math
 import uuid
 from agent.utils import constants
 from dateutil.parser import parse
@@ -6,19 +7,48 @@ from dateutil.parser import parse
 from agent.utils.stack_configs import BLAZEGRAPH_URL
 
 
-class CalculationMetadataException(Exception):
+class CalculationMetadataException(ValueError):
     """Exception for CalculationMetadata"""
 
 
 class CalculationMetadata():
-    def __init__(self, rdf_type, distance: float = None, upperbound=None, lowerbound=None, iri=None, dataset_filter: dict = {}, column_name=None):
+    def __init__(self, rdf_type, distance: float = None, upperbound=None, lowerbound=None, iri=None,
+                 dataset_filter=None, column_name=None, *, output_year=None):
         self.rdf_type = rdf_type
         self.distance = distance
         self.upperbound = upperbound
         self.lowerbound = lowerbound
         self.iri = iri
-        self.dataset_filter = dataset_filter
-        self.column_name = column_name  # for areal calculation only
+        self.dataset_filter = {} if dataset_filter is None else dataset_filter
+        self.column_name = column_name
+        self.output_year = output_year
+        if rdf_type == constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE:
+            self._validate_match_settings()
+
+    def _validate_match_settings(self):
+        try:
+            for field in ('lowerbound', 'upperbound', 'output_year'):
+                value = str(getattr(self, field))
+                setattr(self, field, int(value))
+            self.distance = float(self.distance)
+        except (TypeError, ValueError) as exc:
+            raise CalculationMetadataException(
+                'Matched vector calculations require integer years and a distance'
+            ) from exc
+        if not (1 <= self.lowerbound <= self.upperbound <= 9999 and 1 <= self.output_year <= 9999):
+            raise CalculationMetadataException('Use valid years and an ordered voting window')
+        if not math.isfinite(self.distance) or self.distance < 0:
+            raise CalculationMetadataException('distance must be finite and nonnegative')
+        if self.distance == 0:
+            self.distance = 0.0
+        if not isinstance(self.column_name, str) or not self.column_name.strip():
+            raise CalculationMetadataException('column_name is required')
+        if not isinstance(self.dataset_filter, dict) or any(
+            not isinstance(key, str) or not key or type(value) not in (str, bool, int, float)
+            or (isinstance(value, float) and not math.isfinite(value))
+            for key, value in self.dataset_filter.items()
+        ):
+            raise CalculationMetadataException('dataset_filter must map column names to scalar values')
 
     def get_string(self) -> str:
         name = self.rdf_type.rstrip("/").split("/")[-1]
@@ -58,21 +88,26 @@ class CalculationMetadata():
                 f"<{calculation_iri}> <{constants.HAS_LOWERBOUND}> \"{self.lowerbound}\"^^xsd:dateTime.")
 
         if self.dataset_filter:
-            for key, value in self.dataset_filter.items():
+            for index, (key, value) in enumerate(sorted(self.dataset_filter.items())):
                 dataset_filter_iri = constants.PREFIX_EXPOSURE + \
                     'datasetfilter/' + str(uuid.uuid4())
+                if self.rdf_type == constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE:
+                    dataset_filter_iri = f'{calculation_iri}/filter/{index}'
                 insert_triples.append(
                     f"<{dataset_filter_iri}> a <{constants.DATASET_FITLER}>.")
                 insert_triples.append(
                     f"<{calculation_iri}> <{constants.HAS_DATASET_FILTER}> <{dataset_filter_iri}>.")
                 insert_triples.append(
-                    f"<{dataset_filter_iri}> <{constants.HAS_FILTER_COLUMN}> '{key}'.")
+                    f"<{dataset_filter_iri}> <{constants.HAS_FILTER_COLUMN}> {json.dumps(key)}.")
                 insert_triples.append(
                     f"<{dataset_filter_iri}> <{constants.HAS_FILTER_VALUE}> {format_rdf_literal(value)}.")
 
         if self.column_name:
             insert_triples.append(
-                f"<{calculation_iri}> <{constants.HAS_COLUMN_NAME}> \"{self.column_name}\".")
+                f"<{calculation_iri}> <{constants.HAS_COLUMN_NAME}> {json.dumps(self.column_name)}.")
+
+        if self.output_year is not None:
+            insert_triples.append(f"<{calculation_iri}> <{constants.HAS_OUTPUT_YEAR}> {self.output_year}.")
 
         insert_body = "\n".join(insert_triples)
         query = f"""
@@ -132,11 +167,16 @@ class CalculationMetadata():
 
         if self.column_name is not None:
             where_clauses.append(
-                f"?{var} <{constants.HAS_COLUMN_NAME}> \"{self.column_name}\".")
+                f"?{var} <{constants.HAS_COLUMN_NAME}> {json.dumps(self.column_name)}.")
         else:
             where_clauses.append(
                 f"FILTER NOT EXISTS{{?{var} <{constants.HAS_COLUMN_NAME}> ?column_name.}}")
 
+        if self.rdf_type == constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE:
+            where_clauses.extend([
+                f"?{var} <{constants.HAS_OUTPUT_YEAR}> ?output_year.",
+                f"FILTER (?output_year = {self.output_year})",
+            ])
         return "\n".join(where_clauses)
 
     def __eq__(self, other):
@@ -153,12 +193,12 @@ def get_dataset_filter_where_clauses(calc_var: str, dataset_filter: dict):
         where_clauses.append(
             f"?{calc_var} <{constants.HAS_DATASET_FILTER}> ?filter{i}.")
         where_clauses.append(
-            f"?filter{i} <{constants.HAS_FILTER_COLUMN}> '{key}'; <{constants.HAS_FILTER_VALUE}> {format_rdf_literal(value)}.")
+            f"?filter{i} <{constants.HAS_FILTER_COLUMN}> {json.dumps(key)}; <{constants.HAS_FILTER_VALUE}> {format_rdf_literal(value)}.")
         i += 1
 
     # no extra pairs allowed
     values_block = "\n".join(
-        f'("{k}" {format_rdf_literal(v)})'
+        f'({json.dumps(k)} {format_rdf_literal(v)})'
         for k, v in dataset_filter.items()
     )
     where_clauses.append(f"""
@@ -182,7 +222,8 @@ def get_dataset_filter_where_clauses(calc_var: str, dataset_filter: dict):
 def get_calculation_metadata(iri: str) -> CalculationMetadata:
     from agent.utils.kg_client import kg_client
     query = f"""
-    SELECT DISTINCT ?rdf_type ?distance ?upperbound ?lowerbound ?filter_column ?filter_value ?column_name
+    SELECT DISTINCT ?rdf_type ?distance ?upperbound ?lowerbound ?filter_column ?filter_value ?filter_datatype
+                    ?column_name ?output_year
     WHERE
     {{
         <{iri}> a ?rdf_type.
@@ -190,9 +231,11 @@ def get_calculation_metadata(iri: str) -> CalculationMetadata:
         OPTIONAL{{<{iri}> <{constants.HAS_UPPERBOUND}> ?upperbound.}}
         OPTIONAL{{<{iri}> <{constants.HAS_LOWERBOUND}> ?lowerbound.}}
         OPTIONAL{{<{iri}> <{constants.HAS_COLUMN_NAME}> ?column_name.}}
+        OPTIONAL{{<{iri}> <{constants.HAS_OUTPUT_YEAR}> ?output_year.}}
         OPTIONAL{{<{iri}> <{constants.HAS_DATASET_FILTER}> ?dataset_filter.
             ?dataset_filter <{constants.HAS_FILTER_COLUMN}> ?filter_column;
-            <{constants.HAS_FILTER_VALUE}> ?filter_value.}}
+            <{constants.HAS_FILTER_VALUE}> ?filter_value.
+            BIND(DATATYPE(?filter_value) AS ?filter_datatype)}}
     }}
     """
 
@@ -204,6 +247,7 @@ def get_calculation_metadata(iri: str) -> CalculationMetadata:
     upperbound = None
     lowerbound = None
     column_name = None
+    output_year = None
     dataset_filter = {}
     for row in query_results:
         if rdf_type is not None and rdf_type != row['rdf_type']:
@@ -230,11 +274,21 @@ def get_calculation_metadata(iri: str) -> CalculationMetadata:
         if 'column_name' in row:
             column_name = row['column_name']
 
+        if 'output_year' in row:
+            if output_year is not None and output_year != row['output_year']:
+                raise CalculationMetadataException('More than one output year')
+            output_year = row['output_year']
         if 'filter_column' in row:
-            dataset_filter[row['filter_column']
-                           ] = parse_value(row['filter_value'])
+            value = row['filter_value']
+            if rdf_type != constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE or (
+                row.get('filter_datatype') != 'http://www.w3.org/2001/XMLSchema#string'
+            ):
+                value = parse_value(value)
+            dataset_filter[row['filter_column']] = value
 
-    return CalculationMetadata(rdf_type=rdf_type, distance=distance, upperbound=upperbound, lowerbound=lowerbound, iri=iri, dataset_filter=dataset_filter, column_name=column_name)
+    return CalculationMetadata(rdf_type=rdf_type, distance=distance, upperbound=upperbound, lowerbound=lowerbound,
+                               iri=iri, dataset_filter=dataset_filter, column_name=column_name,
+                               output_year=output_year)
 
 
 def is_integer(s: str) -> bool:
@@ -284,7 +338,7 @@ def parse_value(s: str):
 
 def format_rdf_literal(value):
     if isinstance(value, str):
-        return f"'{value}'"
+        return json.dumps(value)
     elif isinstance(value, bool):
         if value:
             return "true"

@@ -27,6 +27,12 @@ csv_export_bp = Blueprint(
     'csv_export', __name__, url_prefix='/csv_export')
 
 
+@csv_export_bp.route('/ggva_postal_code', methods=['POST'])
+def ggva_postal_code():
+    from agent.interactor.ggva_export import export_ggva
+    return export_ggva(request.get_json(), _get_subjects, _get_subject_to_label_dict)
+
+
 @csv_export_bp.route('/non_trajectory', methods=['POST'])
 def non_trajectory():
     # example input of JSON request body
