@@ -44,6 +44,5 @@ RUN python -m pip install --upgrade pip setuptools wheel \
 #------------------------------------
 # entry point setup
 #------------------------------------
-# Create the log directory before workers start to avoid concurrent creation.
-CMD ["sh", "-c", "mkdir -p /root/.twa/logs && exec python -m agent.run"]
+CMD ["python", "-m", "agent.run"]
 #==================================================================================================

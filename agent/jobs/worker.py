@@ -16,7 +16,8 @@ def execute_job(job, store, worker_id):
         from agent.interactor.trigger_calculation import run_calculation, run_bulk_calculation
         store.progress(job['id'], worker_id, 'calculating_exposure')
         execute = run_bulk_calculation if kind == 'trigger_bulk' else run_calculation
-        return {'message': execute(job['payload']['inputs'])}
+        result = execute(job['payload']['inputs'])
+        return result if isinstance(result, dict) else {'message': result}
     return execute_timeline_job(job, store, worker_id)
 
 

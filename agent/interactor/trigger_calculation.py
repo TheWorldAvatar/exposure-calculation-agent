@@ -30,6 +30,11 @@ def bulk_trigger_calculation():
         return {'error': 'Provide a JSON object'}, 400
     if not inputs.get('exposure_table') or not inputs.get('rdf_types'):
         return {'error': 'exposure_table and rdf_types are required'}, 400
+    if constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE in inputs['rdf_types']:
+        try:
+            matched_bulk_metadata(inputs)
+        except ValueError as exc:
+            return {'error': str(exc)}, 400
     return enqueue_calculation('trigger_bulk', inputs)
 
 
@@ -52,6 +57,23 @@ def calculation_job_status(job_id):
         if public.get(key) is not None:
             public[key] = public[key].isoformat()
     return public
+
+
+def matched_bulk_metadata(inputs):
+    years, distances, columns = (inputs.get(key) for key in ('output_years', 'distances', 'column_names'))
+    if not all(isinstance(values, list) and values for values in (years, distances, columns)):
+        raise ValueError('output_years, distances, and column_names must be nonempty arrays')
+    filters = inputs.get('dataset_filter_values', {})
+    if not isinstance(filters, dict) or any(not isinstance(values, list) or not values for values in filters.values()):
+        raise ValueError('dataset_filter_values must map column names to nonempty arrays')
+    return [
+        CalculationMetadata(
+            constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE, distance=distance,
+            upperbound=inputs.get('upperbound'), lowerbound=inputs.get('lowerbound'),
+            dataset_filter=dict(zip(filters, values)), column_name=column,
+            output_year=year)
+        for year, distance, column, values in product(years, distances, columns, product(*filters.values()))
+    ]
 
 
 def run_bulk_calculation(inputs):
@@ -132,7 +154,12 @@ def run_bulk_calculation(inputs):
     # get dataset iri to pass the core calculation agent
     exposure_dataset_iri = get_dataset_iri(table_name=exposure_table)
 
+    matched_calculations = (matched_bulk_metadata(inputs)
+                            if constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE in rdf_types else [])
+    subjects = subject if subject is not None else subject_list
     for rdf_type in rdf_types:
+        if rdf_type == constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE:
+            continue
         for distance in distances:
             for dataset_filter in dataset_filters:
                 for column_name in column_names:
@@ -144,7 +171,7 @@ def run_bulk_calculation(inputs):
 
                     # call core calculation agent
                     check_calculation_response(do_calculation(
-                        subject=subject if subject is not None else subject_list,
+                        subject=subjects,
                         calculation=calculation_iri, exposure=exposure_dataset_iri))
 
                     logger.info(
@@ -153,6 +180,13 @@ def run_bulk_calculation(inputs):
                             lowerbound={lowerbound}, dataset_filter={dataset_filter}, exposure={exposure_table}, column_name={column_name}
                         """)
 
+    if matched_calculations:
+        from agent.calculation.matched_vector_feature_attribute import calculate_matched_attributes
+        for metadata in matched_calculations:
+            metadata.iri = initialise_calculation(metadata)
+        matched_calculations = list({metadata.iri: metadata for metadata in matched_calculations}.values())
+        message = calculate_matched_attributes(subjects, exposure_dataset_iri, matched_calculations)
+        return {'message': message, 'calculation_iris': [metadata.iri for metadata in matched_calculations]}
     return f"Finished all calculations for request: {inputs}"
 
 
@@ -168,7 +202,22 @@ def trigger_calculation():
             return {'error': 'dataset_filter must be valid JSON'}, 400
         if not isinstance(inputs['dataset_filter'], dict):
             return {'error': 'dataset_filter must be a JSON object'}, 400
+    if inputs['rdf_type'] == constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE:
+        try:
+            single_calculation_metadata(inputs)
+        except ValueError as exc:
+            return {'error': str(exc)}, 400
     return enqueue_calculation('trigger_single', inputs)
+
+
+def single_calculation_metadata(inputs):
+    rdf_type = inputs['rdf_type']
+    matched_inputs = {}
+    if rdf_type == constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE:
+        matched_inputs = {key: inputs.get(key) for key in ('column_name', 'output_year')}
+    return CalculationMetadata(
+        rdf_type=rdf_type, distance=inputs.get('distance'), upperbound=inputs.get('upperbound'),
+        lowerbound=inputs.get('lowerbound'), dataset_filter=inputs.get('dataset_filter'), **matched_inputs)
 
 
 def run_calculation(inputs):
@@ -176,20 +225,13 @@ def run_calculation(inputs):
     logger.info('Received request to trigger calculation')
 
     rdf_type = inputs.get('rdf_type')
-    distance = inputs.get('distance')
 
     # IRI(s) of subject to calculate
     subject = inputs.get('subject')
     exposure_table = inputs.get('exposure_table')
 
-    # for trajectory time series
-    upperbound = inputs.get('upperbound')
-    lowerbound = inputs.get('lowerbound')
-
     # query to obtain subject IRIs
     subject_query_file = inputs.get('subject_query_file')
-
-    dataset_filter = inputs.get('dataset_filter')
 
     if subject is not None and subject_query_file is not None:
         raise Exception('Provide subject or subject_query_file, but not both')
@@ -203,8 +245,8 @@ def run_calculation(inputs):
     exposure_dataset_iri = get_dataset_iri(table_name=exposure_table)
 
     # this will initialise a calculation if it does not exist and return the instantiated iri, or return an existing iri
-    calculation_iri = initialise_calculation(CalculationMetadata(
-        rdf_type=rdf_type, distance=distance, upperbound=upperbound, lowerbound=lowerbound, dataset_filter=dataset_filter))
+    metadata = single_calculation_metadata(inputs)
+    calculation_iri = initialise_calculation(metadata)
 
     logger.info('Calling core calculation agent')
 
@@ -212,7 +254,10 @@ def run_calculation(inputs):
     agent_response = do_calculation(subject=subject if subject is not None else subject_list,
                                     calculation=calculation_iri, exposure=exposure_dataset_iri)
 
-    return check_calculation_response(agent_response)
+    message = check_calculation_response(agent_response)
+    if rdf_type == constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE:
+        return {'message': message, 'calculation_iris': [calculation_iri]}
+    return message
 
 
 def check_calculation_response(response):
@@ -231,7 +276,7 @@ def get_dataset_iri(table_name):
     SELECT ?{var_name}
     WHERE {{
         ?{var_name} a <{constants.DCAT_DATASET}>;
-            <{constants.DCTERM_TITLE}> "{table_name}".
+            <{constants.DCTERM_TITLE}> {json.dumps(table_name)}.
     }}
     """
     query_results = kg_client.remote_store_client.executeQuery(query)

@@ -463,6 +463,13 @@ def _process_time_filter(trips: list[Trip], timezone: str, exposure_dataset: Exp
     _set_business_start_end(business_establishments)
     _set_regular_schedules(business_establishments)
     _set_adhoc_schedules(business_establishments)
+    missing_business_dates = sum(not business.start_and_end for business in business_establishments.values())
+    missing_regular_schedules = sum(not business.regular_schedule_dict for business in business_establishments.values())
+    if missing_business_dates or missing_regular_schedules:
+        logger.info(
+            'Of %d candidate establishments, %d have no business start/end dates and %d have no regular schedules',
+            len(business_establishments), missing_business_dates, missing_regular_schedules)
+
     if calculation_type == constants.TRAJECTORY_TIME_FILTER_COUNT:
         _opening_hours_filter_full_containment(
             trips_to_consider, tz, business_establishments)
