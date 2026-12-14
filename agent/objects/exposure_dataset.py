@@ -33,7 +33,7 @@ def get_exposure_dataset(dataset_iri):
     PREFIX dcterms: <http://purl.org/dc/terms/>
     PREFIX dcat: <http://www.w3.org/ns/dcat#>
 
-    SELECT ?url ?table_name ?geometry_column ?area_column ?iri_column ?start_date ?end_date
+    SELECT DISTINCT ?url ?table_name ?geometry_column ?area_column ?iri_column ?start_date ?end_date
     WHERE {{
         ?catalog <{constants.DATASET_PREDICATE}> <{dataset_iri}>.
         <{dataset_iri}> <{constants.DCTERM_TITLE}> ?table_name.
