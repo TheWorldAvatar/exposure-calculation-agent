@@ -27,6 +27,19 @@ class Trip:
     def set_exposure_result(self, exposure_result):
         self.exposure_result = exposure_result
 
+    def midpoint_intervals(self):
+        """Return projected midpoint coordinates and elapsed hours as parallel arrays."""
+        xs, ys, hours = [], [], []
+        for start, end, start_time, end_time in zip(
+            self.points_list, self.points_list[1:], self.time_list, self.time_list[1:]
+        ):
+            duration = (end_time - start_time).total_seconds() / 3600
+            if duration > 0:
+                xs.append((start.x + end.x) / 2)
+                ys.append((start.y + end.y) / 2)
+                hours.append(duration)
+        return {'xs': xs, 'ys': ys, 'hours': hours}
+
     def set_iri_wkt_dict(self, iri_wkt_dict: dict[str, str]):
         # should be a property in the BusinesEstablishment class naturally, but placing it here due to convenience
         self.iri_wkt_dict = iri_wkt_dict
