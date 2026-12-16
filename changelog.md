@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.8.0
+
+- Changed vector and raster trajectory calculations to sample exposure at the midpoint of each positive-duration GPS interval and weight it by the interval duration.
+- `TrajectoryCount` now returns feature-hours. `TrajectoryArea` and `TrajectoryRasterArea` return square metre-hours.
+- `TrajectoryAreaWeightedSum` now integrates area-weighted raster sums over time. `TrajectoryRasterAverage` returns a duration-weighted mean over intervals with valid pixels.
+
+## 2.7.1
+
+- Removed duplicate results from the exposure dataset query.
+
 ## 2.7.0
 
 - Added `MatchedVectorFeatureAttribute` for matching points to nearby features across a range of years and retrieving an attribute for a selected output year.
