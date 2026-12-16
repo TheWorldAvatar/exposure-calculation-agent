@@ -31,13 +31,16 @@ rdf_type_to_sql_path = {
 }
 
 rdf_type_to_ts_class = {
-    constants.TRAJECTORY_COUNT: stack_clients_view.java.lang.Integer.TYPE,
+    constants.TRAJECTORY_COUNT: stack_clients_view.java.lang.Double.TYPE,
     constants.TRAJECTORY_AREA: stack_clients_view.java.lang.Double.TYPE,
-    constants.TRAJECTORY_AREA_WEIGHTED_SUM: stack_clients_view.java.lang.Double.TYPE,
-    constants.TRAJECTORY_RASTER_AREA: stack_clients_view.java.lang.Double.TYPE,
-    constants.TRAJECTORY_RASTER_AVERAGE: stack_clients_view.java.lang.Double.TYPE,
+    **dict.fromkeys(constants.TRAJECTORY_RASTER_TYPES, stack_clients_view.java.lang.Double.TYPE),
     constants.TRAJECTORY_TIME_FILTER_COUNT: stack_clients_view.java.lang.Integer.TYPE,
     constants.TRAJECTORY_TIME_FILTER_COUNT_DETAILED: stack_clients_view.java.lang.Integer.TYPE
+}
+
+vector_duration_units = {
+    constants.TRAJECTORY_COUNT: constants.FEATURE_HOURS,
+    constants.TRAJECTORY_AREA: constants.SQUARE_METRE_HOURS,
 }
 
 
@@ -77,7 +80,8 @@ def _prepare_trajectory(calculation_input, *, timeline=False):
     logger.info('Processing trips')
     if trip_list:
         # split trajectory into trips
-        trips = _process_trip(trip_list, points, timestamp_list, session_ids=session_ids)
+        trips = _process_trip(
+            trip_list, points, timestamp_list, session_ids=session_ids)
     else:
         # entire trajectory considered as a single trip
         trips = [Trip(full_points_list=points,
@@ -90,8 +94,10 @@ def _prepare_trajectory(calculation_input, *, timeline=False):
 
 def _calculate_vector_trajectory(calculation_input, centroid, proj4text, trips, java_time_list, sources):
     exposure_dataset = get_exposure_dataset(calculation_input.exposure)
+    rdf_type = calculation_input.calculation_metadata.rdf_type
+    unit = vector_duration_units.get(rdf_type)
 
-    with open(rdf_type_to_sql_path[calculation_input.calculation_metadata.rdf_type], "r") as f:
+    with open(rdf_type_to_sql_path[rdf_type], "r") as f:
         calculation_sql = f.read()
 
     # create temp table for efficiency
@@ -106,7 +112,7 @@ def _calculate_vector_trajectory(calculation_input, centroid, proj4text, trips, 
 
     # different calculation types require different additional columns
     # time filter needs the iri of the feature for time filtering later, where data are stored as triples
-    if calculation_input.calculation_metadata.rdf_type in [constants.TRAJECTORY_TIME_FILTER_COUNT, constants.TRAJECTORY_TIME_FILTER_COUNT_DETAILED]:
+    if unit is None:
         columns.append(exposure_dataset.iri_column + ' AS iri')
 
     select_clause = ",\n       ".join(columns)
@@ -119,7 +125,8 @@ def _calculate_vector_trajectory(calculation_input, centroid, proj4text, trips, 
         parameter = f'dataset_filter_{index}'
         where_clauses.append(f'{quoted_column} = %({parameter})s')
         filter_params[parameter] = value
-    dataset_filters = 'WHERE ' + ' AND '.join(where_clauses) if where_clauses else ''
+    dataset_filters = 'WHERE ' + \
+        ' AND '.join(where_clauses) if where_clauses else ''
 
     with open("agent/calculation/resources/temp_table_trajectory.sql", "r") as f:
         temp_table_sql = f.read()
@@ -135,34 +142,35 @@ def _calculate_vector_trajectory(calculation_input, centroid, proj4text, trips, 
             calculation_sql = calculation_sql.format(TEMP_TABLE=temp_table)
 
             for trip in tqdm(trips, mininterval=60, ncols=80, file=sys.stdout):
-                # two types of replacement, table name via python, variables via psycopg2,
-                # supposed to be more secure against sql injection like this
                 replacements = {
-                    'GEOMETRY_PLACEHOLDER': trip.trajectory.wkt,
-                    'DISTANCE_PLACEHOLDER': calculation_input.calculation_metadata.distance
-                }
+                    'DISTANCE_PLACEHOLDER': calculation_input.calculation_metadata.distance}
+                if unit is None:
+                    replacements['GEOMETRY_PLACEHOLDER'] = trip.trajectory.wkt
+                else:
+                    intervals = trip.midpoint_intervals()
+                    if not intervals['hours']:
+                        trip.set_exposure_result(0.0)
+                        continue
+                    replacements.update(intervals)
 
                 cur.execute(calculation_sql, replacements)
                 if cur.description:
                     query_result = cur.fetchall()
-                    if calculation_input.calculation_metadata.rdf_type in [constants.TRAJECTORY_TIME_FILTER_COUNT, constants.TRAJECTORY_TIME_FILTER_COUNT_DETAILED]:
+                    if unit is None:
                         iri_wkt_dict = {row['iri']: row['wkt']
                                         for row in query_result}
                         trip.set_iri_wkt_dict(iri_wkt_dict)
                     else:
-                        # 1 trip is expected to have one row of result
-                        if query_result[0]['exposure_result'] is None:
-                            trip.set_exposure_result(0)
-                        else:
-                            trip.set_exposure_result(
-                                query_result[0]['exposure_result'])
+                        trip.set_exposure_result(
+                            query_result[0]['exposure_result'])
 
-    if calculation_input.calculation_metadata.rdf_type in [constants.TRAJECTORY_TIME_FILTER_COUNT, constants.TRAJECTORY_TIME_FILTER_COUNT_DETAILED]:
+    if unit is None:
         timezone = _get_time_zone(centroid)
         _process_time_filter(trips=trips, timezone=timezone,
-                             exposure_dataset=exposure_dataset, calculation_type=calculation_input.calculation_metadata.rdf_type)
+                             exposure_dataset=exposure_dataset, calculation_type=rdf_type)
 
-    _persist_results(calculation_input, trips, sources, java_time_list)
+    _persist_results(calculation_input, trips, sources,
+                     java_time_list, unit=unit)
 
     complete_message = 'Trajectory calculation complete'
     logger.info(complete_message)
@@ -217,33 +225,40 @@ def _load_trajectories(subject, lowerbound, upperbound, *, session_ids=None):
         if not points:
             continue
         if combined and trip_iri is None and session_ids is None:
-            raise ValueError('Run joint trip detection for all devices before calculating exposure')
+            raise ValueError(
+                'Run joint trip detection for all devices before calculating exposure')
         if len(points) != len(timestamps) or len(points) != len(native_times):
-            raise ValueError('Trajectory values and timestamps are not aligned')
+            raise ValueError(
+                'Trajectory values and timestamps are not aligned')
         if trip_iri is not None and (len(labels) != len(points) or any(v is None for v in labels)):
-            raise ValueError('Every trajectory observation must have a trip label')
+            raise ValueError(
+                'Every trajectory observation must have a trip label')
         if trip_iri is not None:
             labels = [int(label) for label in labels]
         for i, point in enumerate(points):
             if timestamps[i].utcoffset() is None:
-                raise ValueError('Trajectory timestamps must include a timezone')
+                raise ValueError(
+                    'Trajectory timestamps must include a timezone')
             rows.append((timestamps[i], point_iri, i, point,
                          labels[i] if trip_iri is not None else None, native_times[i],
                          sessions[i] if sessions is not None else None))
     rows.sort(key=lambda row: (row[0], row[1], row[2]))
     has_labels = any(row[4] is not None for row in rows)
     if has_labels and any(row[4] is None for row in rows):
-        raise ValueError('Trajectory sources must either all have trip labels or all omit them')
+        raise ValueError(
+            'Trajectory sources must either all have trip labels or all omit them')
     if combined and has_labels:
         seen = set()
         previous = None
         for i, row in enumerate(rows):
             label = row[4]
             if i and row[0] == rows[i - 1][0] and label != previous:
-                raise ValueError('Conflicting trip indices at the same timestamp')
+                raise ValueError(
+                    'Conflicting trip indices at the same timestamp')
             if i == 0 or label != previous:
                 if label != 0 and label in seen:
-                    raise ValueError('Nonzero trip index occurs in separate groups; rerun joint trip detection')
+                    raise ValueError(
+                        'Nonzero trip index occurs in separate groups; rerun joint trip detection')
                 seen.add(label)
             previous = label
     if session_ids is not None:
@@ -253,31 +268,52 @@ def _load_trajectories(subject, lowerbound, upperbound, *, session_ids=None):
             [r[5] for r in rows], [r[0] for r in rows], [r[1] for r in rows])
 
 
-def _persist_results(calculation_input, trips, sources, native_times):
+def _persist_results(calculation_input, trips, sources, native_times, *, unit=None):
     """Broadcast combined trip results back to each source time series."""
     from agent.utils.kg_client import kg_client
     values = [trip.exposure_result for trip in trips
               for _ in range(trip.upper_index - trip.lower_index + 1)]
     if len(values) != len(sources) or len(values) != len(native_times):
-        raise ValueError('Exposure results and source observations are not aligned')
+        raise ValueError(
+            'Exposure results and source observations are not aligned')
     for subject in dict.fromkeys(sources):
         source_input = replace(calculation_input, subject=subject)
         result_iri = _get_exposure_result(source_input)
         if result_iri is None:
-            instantiate_result_ontop(calculation_input=source_input)
+            instantiate_result_ontop(
+                calculation_input=source_input, trajectory_unit=unit)
             result_iri = _get_exposure_result(source_input)
             if result_iri is None:
                 raise RuntimeError('Failed to obtain new result IRI')
         ts_client = TimeSeriesClient(subject)
-        if kg_client.get_time_series(result_iri) is None:
+        if not ts_client.has_time_series(result_iri):
+            subject_series = kg_client.get_time_series(subject)
+            if subject_series is None:
+                raise RuntimeError(
+                    f'No target time series found for trajectory {subject}')
             ts_client.add_columns(
-                time_series_iri=kg_client.get_time_series(subject), data_iri=[result_iri],
+                time_series_iri=subject_series, data_iri=[result_iri],
                 class_list=[rdf_type_to_ts_class[calculation_input.calculation_metadata.rdf_type]])
+        elif unit is not None and calculation_input.calculation_metadata.rdf_type == constants.TRAJECTORY_COUNT:
+            ts_client.promote_integer_result(result_iri)
         indices = [i for i, source in enumerate(sources) if source == subject]
         result = ts_client.create_time_series(
             times=[native_times[i] for i in indices], data_iri_list=[result_iri],
             values=[[values[i] for i in indices]])
         ts_client.add_time_series(result)
+        if unit is not None:
+            with postgis_client.connect() as conn:
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """
+                        UPDATE exposure_result
+                        SET unit = %s
+                        WHERE subject = %s AND exposure = %s AND calculation = %s
+                          AND unit IS DISTINCT FROM %s
+                        """,
+                        (unit, subject, source_input.exposure,
+                         source_input.calculation_metadata.iri, unit),
+                    )
 
 
 def _create_result_time_series(trips: list[Trip], result_iri: str, time_list, ts_client: TimeSeriesClient):
@@ -304,14 +340,17 @@ def _get_timeline_measures(point_iri: str):
         }}
     }}
     """
-    rows = json.loads(kg_client.remote_store_client.executeQuery(query).toString())
+    rows = json.loads(
+        kg_client.remote_store_client.executeQuery(query).toString())
     if len(rows) != 1:
-        raise ValueError(f'Timeline trajectory {point_iri} has missing or ambiguous timeline metadata')
+        raise ValueError(
+            f'Timeline trajectory {point_iri} has missing or ambiguous timeline metadata')
     trip = rows[0].get('trip')
     if trip is None:
         return None, None
     if not rows[0].get('session'):
-        raise ValueError(f'Timeline trajectory {point_iri} with trips requires exactly one session-ID measure')
+        raise ValueError(
+            f'Timeline trajectory {point_iri} with trips requires exactly one session-ID measure')
     return trip, rows[0]['session']
 
 
@@ -390,7 +429,8 @@ def _get_time_series_sparql(subject: str, trip: str, lowerbound, upperbound,
         if (len(sessions) != len(points)
                 or any(value is None or str(value).strip() == '' for value in sessions)
                 or time_series.get_timestamp(session_iri) != time_series.get_timestamp(subject)):
-            raise ValueError('Every timeline observation must have an aligned session ID')
+            raise ValueError(
+                'Every timeline observation must have an aligned session ID')
         session_ids.extend(sessions)
 
     if trip is not None:
@@ -463,8 +503,10 @@ def _process_time_filter(trips: list[Trip], timezone: str, exposure_dataset: Exp
     _set_business_start_end(business_establishments)
     _set_regular_schedules(business_establishments)
     _set_adhoc_schedules(business_establishments)
-    missing_business_dates = sum(not business.start_and_end for business in business_establishments.values())
-    missing_regular_schedules = sum(not business.regular_schedule_dict for business in business_establishments.values())
+    missing_business_dates = sum(
+        not business.start_and_end for business in business_establishments.values())
+    missing_regular_schedules = sum(
+        not business.regular_schedule_dict for business in business_establishments.values())
     if missing_business_dates or missing_regular_schedules:
         logger.info(
             'Of %d candidate establishments, %d have no business start/end dates and %d have no regular schedules',

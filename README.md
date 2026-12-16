@@ -10,6 +10,7 @@ Calculates exposure of specified subjects to features in the environment. This a
 - [User facing APIs](#user-facing-apis)
 - [Time filtering](README_time_filter.md)
 - [Authenticated Timeline API](README_trajectory_timeline.md)
+- [Matched vector feature attributes and GGVA export](README_matched_vector_feature.md)
 
 ## Environment variables
 
@@ -226,11 +227,11 @@ Subjects are PostGIS point time series instantiated using `com.cmclinnovations.s
 
 | Type | Exposure dataset | Operation | SQL / details |
 | --- | --- | --- | --- |
-| `TrajectoryCount` | Vector | Count features within the specified distance of each trip | [Query](agent/calculation/resources/count_trajectory.sql) |
-| `TrajectoryArea` | Polygon | Sum intersection area within each trip buffer | [Query](agent/calculation/resources/area_trajectory.sql) |
-| `TrajectoryAreaWeightedSum` | Raster with pixel areas | Sum pixel value × pixel area within each trip buffer | [Query](agent/calculation/resources/area_weighted_sum_trajectory.sql) |
-| `TrajectoryRasterArea` | Raster with pixel areas | Sum pixel areas within each trip buffer | [Query](agent/calculation/resources/raster_area_trajectory.sql) |
-| `TrajectoryRasterAverage` | Raster | Average pixel values within each trip buffer | [Query](agent/calculation/resources/raster_average_trajectory.sql) |
+| `TrajectoryCount` | Vector | Integrate nearby feature counts over the trip in feature-hours | [Query](agent/calculation/resources/count_trajectory.sql) |
+| `TrajectoryArea` | Polygon | Integrate local intersection area over the trip in m²·h | [Query](agent/calculation/resources/area_trajectory.sql) |
+| `TrajectoryAreaWeightedSum` | Raster with pixel areas | Time integral of local area-weighted raster sums | [Query](agent/calculation/resources/time_weighted_trajectory_raster.sql) |
+| `TrajectoryRasterArea` | Raster with pixel areas | Time integral of local valid-pixel areas | [Query](agent/calculation/resources/time_weighted_trajectory_raster.sql) |
+| `TrajectoryRasterAverage` | Raster | Duration-weighted mean of local raster averages | [Query](agent/calculation/resources/time_weighted_trajectory_raster.sql) |
 | `TrajectoryTimeFilterCount` | Vector with feature IRIs and temporal metadata | Count nearby features whose opening hours contain the entire trip | [Time filtering](README_time_filter.md) |
 | `TrajectoryTimeFilterCountDetailed` | Vector with feature IRIs and temporal metadata | Allow trip overlap, then check the timestamp of the closest recorded GPS point against opening hours | [Time filtering](README_time_filter.md) |
 
@@ -289,15 +290,23 @@ Datasets must be uploaded through the stack data uploader and located in the sam
 
 Use pixel areas in square metres for area results in m². `TrajectoryRasterAverage` requires no area column; configure it with the same distance metadata and a raster dataset.
 
+### Time-weighted vector trajectories
+
+`TrajectoryCount` counts features within the configured distance of each interval midpoint. `TrajectoryArea` sums feature intersection areas inside that midpoint's buffer. Both multiply the local result by the interval duration in hours and sum across the trip. A trip with no positive-duration intervals returns zero.
+
+These calculations reuse their existing calculation and result IRIs. On recalculation, a legacy integer count series is promoted to double precision in Ontop storage. Rerun the full original observation range to replace all legacy values before using the updated unit across the series.
+
 ### Raster trajectory behaviour
 
-The three raster trajectory calculations clip tiles to each trip buffer and exclude NoData pixels from summary statistics:
+The agent buffers the midpoint of every positive-duration interval between consecutive GPS points using the configured distance. It transforms each buffer into the raster CRS and clips the intersecting tiles in one query per trip. Overlapping buffers contribute separately. Valid zero-valued pixels are included.
 
-- `TrajectoryAreaWeightedSum`: sum each tile's retained pixel values, multiply by its pixel area, then sum across tiles.
-- `TrajectoryRasterArea`: multiply each tile's retained pixel count by its pixel area, then sum across tiles.
-- `TrajectoryRasterAverage`: divide the total retained pixel sum by the total retained pixel count across tiles.
+- `TrajectoryAreaWeightedSum` sums local pixel values multiplied by their area and the interval duration in hours. The unit is the raster unit multiplied by square metre-hours.
+- `TrajectoryRasterArea` sums local valid-pixel area multiplied by the interval duration in hours. The unit is square metre-hours.
+- `TrajectoryRasterAverage` weights local pixel means by their interval duration and divides by the duration with valid pixels. The unit is the raster unit.
 
-They return zero when no valid pixels contribute. All tiles selected by the dataset filters must share one known, positive SRID. Tiles remain in their original CRS; the agent transforms each AEQD trip buffer into that CRS before clipping.
+Declare the raster unit on the dataset with `exposure:hasUnit` as a string literal. The raster-dependent unit is unspecified if that metadata is missing. Trips without positive-duration intervals or valid pixels return zero. Filtered tiles must share one known, positive SRID. Long GPS intervals use the same midpoint approximation.
+
+Raster trajectory runs reuse the calculation IRI for matching settings. They replace values at the timestamps they process and update the result's unit. To replace all values from a legacy whole-trip calculation, rerun it over its full original set of observations.
 
 ### Dataset filters
 

@@ -1,10 +1,11 @@
-WITH buffer_circle AS (
-    SELECT ST_Buffer(
-        ST_GeomFromText(%(GEOMETRY_PLACEHOLDER)s),
-        %(DISTANCE_PLACEHOLDER)s  -- buffer radius in meters
-    ) AS geom
+WITH buffers AS (
+    SELECT ST_Buffer(ST_MakePoint(x, y), %(DISTANCE_PLACEHOLDER)s) AS geom,
+           SUM(hours) AS hours
+    FROM unnest(%(xs)s::double precision[], %(ys)s::double precision[],
+                %(hours)s::double precision[]) AS intervals(x, y, hours)
+    GROUP BY x, y
 )
-
-SELECT SUM(ST_Area(ST_Intersection(wkb_geometry, buffer_circle.geom))) As exposure_result
-FROM {TEMP_TABLE}, buffer_circle
-WHERE ST_Intersects(wkb_geometry, buffer_circle.geom)
+SELECT COALESCE(SUM(ST_Area(ST_Intersection(f.wkb_geometry, b.geom)) * b.hours), 0.0)
+       AS exposure_result
+FROM buffers b
+JOIN {TEMP_TABLE} f ON ST_Intersects(f.wkb_geometry, b.geom);

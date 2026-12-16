@@ -24,6 +24,19 @@ def trajectory_raster(calculation_input, *, timeline=False):
         return 'Trajectory time series is empty', 404
     _, proj4text, trips, native_times, sources = prepared
     dataset = get_exposure_dataset(calculation_input.exposure)
+    is_average = rdf_type == constants.TRAJECTORY_RASTER_AVERAGE
+    if is_average:
+        tile_value = '(stats).sum'
+        exposure = 'SUM(value / NULLIF(cell_count, 0) * hours) / SUM(hours)'
+        unit = dataset.unit or ''
+    elif rdf_type == constants.TRAJECTORY_RASTER_AREA:
+        tile_value = '(stats).count * area'
+        exposure = 'SUM(value * hours)'
+        unit = constants.SQUARE_METRE_HOURS
+    else:
+        tile_value = '(stats).sum * area'
+        exposure = 'SUM(value * hours)'
+        unit = f'{dataset.unit} · {constants.SQUARE_METRE_HOURS}' if dataset.unit else ''
 
     filters = []
     filter_params = {}
@@ -36,15 +49,12 @@ def trajectory_raster(calculation_input, *, timeline=False):
     replacements = dict(
         EXPOSURE_DATASET=_quote_identifier(dataset.table_name),
         GEOMETRY_COLUMN=_quote_identifier(dataset.geometry_column or constants.RASTER_GEOMETRY_COLUMN),
-        AREA_COLUMN=_quote_identifier(dataset.area_column) if rdf_type != constants.TRAJECTORY_RASTER_AVERAGE else '',
+        TILE_AREA='' if is_average else f', r.{_quote_identifier(dataset.area_column)} AS area',
+        TILE_VALUE=tile_value,
+        EXPOSURE=exposure,
         DATASET_FILTERS='\n'.join(filters))
 
-    sql_paths = {
-        constants.TRAJECTORY_AREA_WEIGHTED_SUM: 'area_weighted_sum_trajectory.sql',
-        constants.TRAJECTORY_RASTER_AREA: 'raster_area_trajectory.sql',
-        constants.TRAJECTORY_RASTER_AVERAGE: 'raster_average_trajectory.sql',
-    }
-    calculation_sql = (resources / sql_paths[rdf_type]).read_text().format(**replacements)
+    calculation_sql = (resources / 'time_weighted_trajectory_raster.sql').read_text().format(**replacements)
     srid_sql = (
         'SELECT DISTINCT ST_SRID(r.{GEOMETRY_COLUMN}) AS srid '
         'FROM {EXPOSURE_DATASET} r '
@@ -67,10 +77,13 @@ def trajectory_raster(calculation_input, *, timeline=False):
                 if not srids:
                     trip.set_exposure_result(0)
                     continue
-                params['GEOMETRY_PLACEHOLDER'] = trip.trajectory.wkt
-                cur.execute(calculation_sql, params)
+                intervals = trip.midpoint_intervals()
+                if not intervals['hours']:
+                    trip.set_exposure_result(0)
+                    continue
+                cur.execute(calculation_sql, {**params, **intervals})
                 trip.set_exposure_result(cur.fetchone()['exposure_result'])
 
-    _persist_results(calculation_input, trips, sources, native_times)
+    _persist_results(calculation_input, trips, sources, native_times, unit=unit)
     logger.info('Trajectory calculation complete')
     return 'Trajectory calculation complete', 200

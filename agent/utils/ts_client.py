@@ -1,5 +1,7 @@
 from twa import agentlogging
 from contextlib import contextmanager
+from psycopg2 import sql
+from agent.utils.postgis_client import postgis_client
 from agent.utils.stack_gateway import stack_clients_view
 from agent.utils.stack_configs import STACK_OUTGOING, RDB_USER, RDB_URL, RDB_PASSWORD
 
@@ -67,6 +69,65 @@ class TimeSeriesClient:
             self.tsclient.addColumnsToExistingTimeSeries(
                 time_series_iri, data_iri, class_list, None, conn)
         logger.info('Added new columns')
+
+    def has_time_series(self, data_iri):
+        """Check whether the data IRI is registered in SQL."""
+        with self.connect() as conn:
+            return self.tsclient.checkDataHasTimeSeries(data_iri, conn)
+
+    @staticmethod
+    def promote_integer_result(data_iri):
+        """Move an Ontop result to double precision without replacing its IRI."""
+        with postgis_client.connect() as conn, conn.cursor() as cur:
+            cur.execute("""
+                SELECT table_schema
+                FROM information_schema.tables
+                WHERE table_name = 'time_series_data_iri'
+            """)
+            matches = []
+            for (schema,) in cur.fetchall():
+                iri_table = sql.Identifier(schema, 'time_series_data_iri')
+                type_table = sql.Identifier(schema, 'time_series_data_type')
+                cur.execute(sql.SQL("""
+                    SELECT i.data_iri_index, c.column_name, c.data_type
+                    FROM {} i
+                    JOIN {} t USING (data_type_index)
+                    JOIN information_schema.columns c ON c.column_name = t.data_type
+                    WHERE i.data_iri = %s AND c.table_schema = %s
+                      AND c.table_name = 'time_series_data'
+                    FOR UPDATE OF i
+                """).format(iri_table, type_table), (data_iri, schema))
+                matches.extend((schema, *row) for row in cur.fetchall())
+
+            if len(matches) != 1:
+                raise TimeSeriesException(f'Cannot locate unique Ontop storage for {data_iri}')
+            schema, index, source_column, source_type = matches[0]
+            if source_type == 'double precision':
+                return
+            if source_type != 'integer':
+                raise TimeSeriesException(f'Unexpected storage type for {data_iri}: {source_type}')
+
+            cur.execute(sql.SQL("""
+                SELECT t.data_type_index, c.column_name
+                FROM {} t
+                JOIN information_schema.columns c ON c.column_name = t.data_type
+                WHERE c.table_schema = %s AND c.table_name = 'time_series_data'
+                  AND c.data_type = 'double precision'
+                  AND c.column_name <> 'time_as_number'
+            """).format(sql.Identifier(schema, 'time_series_data_type')), (schema,))
+            targets = cur.fetchall()
+            if len(targets) != 1:
+                raise TimeSeriesException(f'Cannot locate unique double storage for {data_iri}')
+            target_index, target_column = targets[0]
+            cur.execute(sql.SQL("""
+                UPDATE {} SET {} = {}, {} = NULL WHERE data_iri_index = %s
+            """).format(
+                sql.Identifier(schema, 'time_series_data'),
+                sql.Identifier(target_column), sql.Identifier(source_column), sql.Identifier(source_column),
+            ), (index,))
+            cur.execute(sql.SQL("""
+                UPDATE {} SET data_type_index = %s WHERE data_iri_index = %s
+            """).format(sql.Identifier(schema, 'time_series_data_iri')), (target_index, index))
 
     def delete_data(self, data_list: list):
         with self.connect() as conn:

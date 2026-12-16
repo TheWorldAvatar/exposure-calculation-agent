@@ -12,7 +12,7 @@ from agent.utils.postgis_client import postgis_client
 from psycopg2.extras import RealDictCursor, execute_values
 from agent.utils.stack_gateway import stack_clients_view
 from pathlib import Path
-from agent.utils.constants import METRE_SQUARED, EXPOSURE_RESULT
+from agent.utils.constants import EXPOSURE_RESULT
 import json
 import time
 import statistics
@@ -21,11 +21,8 @@ import pandas as pd
 logger = agentlogging.get_logger('dev')
 
 rdf_type_to_unit = {
-    constants.TRAJECTORY_COUNT: '',
-    constants.TRAJECTORY_AREA: METRE_SQUARED,
-    constants.TRAJECTORY_AREA_WEIGHTED_SUM: METRE_SQUARED,
-    constants.TRAJECTORY_RASTER_AREA: METRE_SQUARED,
-    constants.TRAJECTORY_RASTER_AVERAGE: '',
+    constants.TRAJECTORY_COUNT: constants.FEATURE_HOURS,
+    constants.TRAJECTORY_AREA: constants.SQUARE_METRE_HOURS,
     constants.TRAJECTORY_TIME_FILTER_COUNT: '',
     constants.TRAJECTORY_TIME_FILTER_COUNT_DETAILED: ''
 }
@@ -66,18 +63,23 @@ def ensure_exposure_result_tables(cur):
     cur.execute(create_table)
 
 
-def instantiate_result_ontop(subject_to_value_dict: dict = None, calculation_input: CalculationInput = None):
+def instantiate_result_ontop(subject_to_value_dict: dict = None, calculation_input: CalculationInput = None,
+                             *, trajectory_unit=None):
+    is_trajectory = calculation_input.calculation_metadata.rdf_type in constants.TRAJECTORY_TYPES
+    if not is_trajectory and not subject_to_value_dict:
+        return
+
     with postgis_client.connect() as conn:
         with conn.cursor() as cur:
             ensure_exposure_result_tables(cur)
 
             data = []
 
-            if calculation_input.calculation_metadata.rdf_type not in constants.TRAJECTORY_TYPES:
+            if not is_trajectory:
                 values = [v.value for v in subject_to_value_dict.values()
                           if v.value is not None]
-                mean = statistics.mean(values)
-                sddev = statistics.stdev(values)
+                mean = statistics.mean(values) if values else None
+                sddev = statistics.stdev(values) if len(values) >= 2 else None
 
                 set_id = _instantiate_result_set(
                     calculation_input, subject_to_value_dict, mean, sddev, conn)
@@ -102,8 +104,11 @@ def instantiate_result_ontop(subject_to_value_dict: dict = None, calculation_inp
                                 calculation_input.calculation_metadata.iri, value.value, value.unit, subject_to_z_score[subject], subject_to_percentile[subject], set_id))
             else:
                 # trajectory case, only one subject
+                unit = trajectory_unit
+                if unit is None:
+                    unit = rdf_type_to_unit[calculation_input.calculation_metadata.rdf_type]
                 data = [(calculation_input.subject, calculation_input.exposure,
-                         calculation_input.calculation_metadata.iri, rdf_type_to_unit[calculation_input.calculation_metadata.rdf_type])]
+                         calculation_input.calculation_metadata.iri, unit)]
 
                 insert_query = """
                     INSERT INTO exposure_result (subject, exposure, calculation, unit)
@@ -304,7 +309,7 @@ def _get_z_score(subject_to_result_dict: dict, mean, sddev):
     subject_to_z_score = {}
 
     for subject in subject_to_result_dict:
-        if subject_to_result_dict[subject].value is not None:
+        if sddev is not None and sddev != 0 and subject_to_result_dict[subject].value is not None:
             subject_to_z_score[subject] = (
                 subject_to_result_dict[subject].value - mean) / sddev
         else:
@@ -335,7 +340,7 @@ def _get_percentile(subject_to_result_dict: dict):
     return percentile_dict
 
 
-def _instantiate_result_set(calculation_input: CalculationInput, subject_to_value_dict: dict, mean: float, sddev: float, conn):
+def _instantiate_result_set(calculation_input: CalculationInput, subject_to_value_dict: dict, mean: float | None, sddev: float | None, conn):
     # check if result set with this combination of subjects exist
     query = """
         SELECT id
