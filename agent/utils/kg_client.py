@@ -6,14 +6,14 @@ from agent.utils.stack_configs import BLAZEGRAPH_URL, STACK_OUTGOING, ONTOP_URL
 from agent.utils.env_configs import NAMESPACE
 import agent.utils.constants as constants
 from twa import agentlogging
-import time
 import requests
 from urllib.parse import urlsplit
 from py4j.java_gateway import JavaObject
 import json
 from datetime import datetime
 from rdflib.plugins.sparql.parser import parseQuery
-from agent.utils.query_ranges import fetch_time_series_rows, is_range_failure
+from agent.utils.query_ranges import fetch_time_series_rows
+from agent.utils.store_retry import RetryRemoteStoreClient
 
 logger = agentlogging.get_logger('dev')
 
@@ -25,7 +25,7 @@ class KgClientException(Exception):
 class KgClient():
     def __init__(self):
         self.remote_store_client = RetryRemoteStoreClient(stack_clients_view.RemoteStoreClient(
-            STACK_OUTGOING, BLAZEGRAPH_URL))
+            STACK_OUTGOING, BLAZEGRAPH_URL), outgoing=True)
         self.ontop_client = RetryRemoteStoreClient(
             stack_clients_view.RemoteStoreClient(ONTOP_URL))
 
@@ -72,7 +72,7 @@ class KgClient():
             <{point_iri}> <{constants.HAS_TIME_SERIES}>/<{constants.HAS_TIME_CLASS}> ?time_class.
         }}
         """
-        query_results = self.remote_store_client.executeQuery(query)
+        query_results = self.remote_store_client.executeQuery(query, required=True)
         return query_results.getJSONObject(0).getString('time_class')
 
     def get_time_series_data(self, measures, lowerbound, upperbound):
@@ -245,30 +245,6 @@ class KgClient():
             subject_list.append(i[select_var])
 
         return subject_list
-
-
-class RetryRemoteStoreClient:
-    def __init__(self, java_client, max_retries=3, delay=10):
-        self.java_client = java_client
-        self.max_retries = max_retries
-        self.delay = delay
-
-    def executeQuery(self, query, *, split_on_failure=False):
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                return self.java_client.executeQuery(query)
-            except Exception as e:
-                # The time-series caller handles interrupted responses by splitting.
-                if split_on_failure and is_range_failure(e):
-                    raise
-                print(f"Attempt {attempt} failed: {e}")
-                if attempt == self.max_retries:
-                    raise
-                time.sleep(self.delay)
-
-    # forward other methods if needed
-    def __getattr__(self, name):
-        return getattr(self.java_client, name)
 
 
 kg_client = KgClient()  # global object shared between modules
