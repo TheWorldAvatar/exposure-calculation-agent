@@ -4,6 +4,8 @@ import threading
 import time
 from uuid import uuid4
 
+from agent.calculation.errors import EmptyReferencePopulationError
+
 from agent.jobs.store import jobs
 from agent.jobs.timeline import execute_job as execute_timeline_job
 
@@ -40,6 +42,9 @@ def run_job(job, worker_id, store=jobs, execute=execute_job):
         store.finish(job['id'], worker_id, result=result)
         logger.info('Exposure job %s completed successfully in %.2f seconds: %s',
                     job['id'], time.perf_counter() - started, result)
+    except EmptyReferencePopulationError as error:
+        logger.warning('Exposure job %s: %s', job['id'], error.message)
+        store.finish(job['id'], worker_id, error=error.message)
     except Exception:
         logger.exception('Exposure job %s for user %s failed after %.2f seconds',
                          job['id'], job.get('owner_id'), time.perf_counter() - started)

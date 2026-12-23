@@ -7,3 +7,4 @@ class CalculationInput:
     subject: str | list[str]
     exposure: str
     calculation_metadata: CalculationMetadata
+    publish_percentiles: bool = False
