@@ -40,11 +40,12 @@ function_map = {
 CALCULATE_ROUTE = '/calculate_exposure'
 
 
-def do_calculation(subject, calculation, exposure, *, timeline=False):
+def do_calculation(subject, calculation, exposure, *, timeline=False, publish_percentiles=False):
     calculation_metadata = get_calculation_metadata(calculation)
 
     calculation_input = CalculationInput(
-        subject=subject, exposure=exposure, calculation_metadata=calculation_metadata)
+        subject=subject, exposure=exposure, calculation_metadata=calculation_metadata,
+        publish_percentiles=publish_percentiles)
 
     # calls the appropriate function according to calculation rdf_type
     if timeline:
@@ -67,6 +68,8 @@ def api():
     """
     logger.info('Core calculation agent request received')
     request_json = request.get_json()
+    if request_json.get('publish_percentiles', False) is not False:
+        return {'error': 'Publish percentiles through a trigger using the registered full subject query'}, 400
     calculation = request_json['calculation']
     subject = request_json['subject']
     exposure = request_json['exposure']

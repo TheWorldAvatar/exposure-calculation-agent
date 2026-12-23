@@ -8,6 +8,7 @@ import agent.utils.constants as constants
 from agent.utils.ts_client import TimeSeriesClient
 from agent.jobs.store import jobs
 import json
+import os
 
 logger = agentlogging.get_logger('dev')
 
@@ -38,7 +39,25 @@ def bulk_trigger_calculation():
     return enqueue_calculation('trigger_bulk', inputs)
 
 
+def publication_requested(inputs):
+    publish = inputs.get('publish_percentiles', False)
+    if type(publish) is not bool:
+        raise ValueError('publish_percentiles must be a boolean')
+    if publish:
+        reference_query = os.getenv('EXPOSURE_REFERENCE_SUBJECT_QUERY_FILE', 'subject_query.sparql')
+        if inputs.get('subject') is not None or inputs.get('subject_query_file') != reference_query:
+            raise ValueError('Publishing requires the registered full subject query')
+        methods = inputs.get('rdf_types') or [inputs.get('rdf_type')]
+        if any(method in constants.TRAJECTORY_TYPES for method in methods):
+            raise ValueError('Trajectory calculations cannot publish reference percentiles')
+    return publish
+
+
 def enqueue_calculation(kind, inputs):
+    try:
+        publication_requested(inputs)
+    except ValueError as exc:
+        return {'error': str(exc)}, 400
     if (inputs.get('subject') is None) == (inputs.get('subject_query_file') is None):
         return {'error': 'Provide either subject or subject_query_file'}, 400
     job_id = jobs.enqueue({'kind': kind, 'inputs': inputs})
@@ -103,6 +122,8 @@ def run_bulk_calculation(inputs):
     # then a calculation is initiated for each of the combinations for each rdf_type provided
 
     from agent.utils.kg_client import kg_client
+    publish_percentiles = publication_requested(inputs)
+    publication = {'publish_percentiles': True} if publish_percentiles else {}
     exposure_table = inputs['exposure_table']
     rdf_types = inputs['rdf_types']
     if 'distances' in inputs:
@@ -172,7 +193,8 @@ def run_bulk_calculation(inputs):
                     # call core calculation agent
                     check_calculation_response(do_calculation(
                         subject=subjects,
-                        calculation=calculation_iri, exposure=exposure_dataset_iri))
+                        calculation=calculation_iri, exposure=exposure_dataset_iri,
+                        **publication))
 
                     logger.info(
                         f"""
@@ -185,7 +207,8 @@ def run_bulk_calculation(inputs):
         for metadata in matched_calculations:
             metadata.iri = initialise_calculation(metadata)
         matched_calculations = list({metadata.iri: metadata for metadata in matched_calculations}.values())
-        message = calculate_matched_attributes(subjects, exposure_dataset_iri, matched_calculations)
+        message = calculate_matched_attributes(
+            subjects, exposure_dataset_iri, matched_calculations, **publication)
         return {'message': message, 'calculation_iris': [metadata.iri for metadata in matched_calculations]}
     return f"Finished all calculations for request: {inputs}"
 
@@ -193,6 +216,11 @@ def run_bulk_calculation(inputs):
 @trigger_calculation_bp.route('/', methods=['POST'])
 def trigger_calculation():
     inputs = request.args.to_dict()
+    if 'publish_percentiles' in inputs:
+        value = inputs['publish_percentiles'].lower()
+        if value not in ('true', 'false'):
+            return {'error': 'publish_percentiles must be true or false'}, 400
+        inputs['publish_percentiles'] = value == 'true'
     if not inputs.get('rdf_type') or not inputs.get('exposure_table'):
         return {'error': 'rdf_type and exposure_table are required'}, 400
     if inputs.get('dataset_filter'):
@@ -222,6 +250,8 @@ def single_calculation_metadata(inputs):
 
 def run_calculation(inputs):
     from agent.utils.kg_client import kg_client
+    publish_percentiles = publication_requested(inputs)
+    publication = {'publish_percentiles': True} if publish_percentiles else {}
     logger.info('Received request to trigger calculation')
 
     rdf_type = inputs.get('rdf_type')
@@ -252,7 +282,8 @@ def run_calculation(inputs):
 
     # call core calculation agent
     agent_response = do_calculation(subject=subject if subject is not None else subject_list,
-                                    calculation=calculation_iri, exposure=exposure_dataset_iri)
+                                    calculation=calculation_iri, exposure=exposure_dataset_iri,
+                                    **publication)
 
     message = check_calculation_response(agent_response)
     if rdf_type == constants.MATCHED_VECTOR_FEATURE_ATTRIBUTE:

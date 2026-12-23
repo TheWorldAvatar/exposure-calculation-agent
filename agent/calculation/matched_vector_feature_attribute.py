@@ -4,12 +4,13 @@ from psycopg2 import sql
 from psycopg2.extras import execute_values
 
 from agent.calculation.shared_utils import (
-    _instantiate_result_set,
+    lock_result_pair,
+    replace_reference_set,
     _upload_ontop_mapping,
     ensure_exposure_result_tables,
     get_iri_to_point_dict,
 )
-from agent.calculation.calculation_input import CalculationInput
+from agent.calculation.errors import EmptyReferencePopulationError
 from agent.objects.exposure_dataset import get_exposure_dataset
 from agent.utils import constants
 from agent.utils.postgis_client import postgis_client
@@ -37,15 +38,17 @@ def prepare_result_schema():
 
 def matched_vector_feature_attribute(calculation_input):
     return calculate_matched_attributes(
-        calculation_input.subject, calculation_input.exposure, [calculation_input.calculation_metadata])
+        calculation_input.subject, calculation_input.exposure, [calculation_input.calculation_metadata],
+        publish_percentiles=calculation_input.publish_percentiles)
 
 
-def calculate_matched_attributes(subject, exposure, calculations):
+def calculate_matched_attributes(subject, exposure, calculations, *, publish_percentiles=False):
     """Reuse spatial inputs and votes for all outputs with identical matching settings."""
     subjects = list(dict.fromkeys(subject if isinstance(subject, list) else [subject]))
     if not subjects:
+        if publish_percentiles:
+            raise EmptyReferencePopulationError()
         return f'Calculated {len(calculations)} matched vector feature attributes for 0 subjects'
-    subject_cohort = dict.fromkeys(subjects)
     points = get_iri_to_point_dict(subjects)
     if any(point.geom_type != 'Point' or point.is_empty for point in points.values()):
         raise ValueError('Matched vector calculation requires nonempty subject points')
@@ -124,14 +127,14 @@ def calculate_matched_attributes(subject, exposure, calculations):
             """, (distance, lower, upper))
             cur.execute('ANALYZE matched_winners')
             for metadata in sorted(outputs, key=lambda item: item.iri):
-                persist_attribute(conn, cur, subject_cohort, exposure, relation, feature_id, metadata)
+                persist_attribute(cur, exposure, relation, feature_id, metadata, publish_percentiles)
             cur.execute('DROP TABLE matched_winners')
     if subjects:
         _upload_ontop_mapping()
     return f'Calculated {len(calculations)} matched vector feature attributes for {len(subjects)} subjects'
 
 
-def persist_attribute(conn, cur, subject_cohort, exposure, relation, feature_id, metadata):
+def persist_attribute(cur, exposure, relation, feature_id, metadata, publish_percentiles):
     # A scalar subquery rejects ambiguous output rows instead of choosing one arbitrarily.
     filters = sorted(metadata.dataset_filter.items())
     filter_sql = sql.SQL('').join(
@@ -149,18 +152,21 @@ def persist_attribute(conn, cur, subject_cohort, exposure, relation, feature_id,
     """).format(column=sql.Identifier(metadata.column_name), relation=relation, feature_id=feature_id,
                 filters=filter_sql),
                 (metadata.output_year, *(value for _, value in filters)))
-    cur.execute('SELECT AVG(value), STDDEV_SAMP(value) FROM matched_attribute_values')
-    mean, sddev = cur.fetchone()
-    cur.execute('SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))', (exposure, metadata.iri))
-    calculation_input = CalculationInput(list(subject_cohort), exposure, metadata)
-    set_id = _instantiate_result_set(calculation_input, subject_cohort, mean, sddev, conn)
+    cur.execute('SELECT COUNT(value), AVG(value), STDDEV_SAMP(value) FROM matched_attribute_values')
+    value_count, mean, sddev = cur.fetchone()
+    if publish_percentiles and not value_count:
+        raise EmptyReferencePopulationError()
+    lock_result_pair(cur, exposure, metadata.iri)
+    set_id = None
+    if publish_percentiles and value_count:
+        set_id = replace_reference_set(cur, exposure, metadata.iri, mean, sddev)
     cur.execute("""
         INSERT INTO exposure_result (
             subject, exposure, calculation, value, unit, matched_feature_id, z_score, percentile, set_id
         )
         SELECT subject, %s, %s, value, '', matched_feature_id,
-               (value - %s) / NULLIF(%s, 0),
-               CASE WHEN value IS NOT NULL THEN
+               CASE WHEN %s THEN (value - %s) / NULLIF(%s, 0) END,
+               CASE WHEN %s AND value IS NOT NULL THEN
                    100 * CUME_DIST() OVER (PARTITION BY (value IS NULL) ORDER BY value)
                END, %s
         FROM matched_attribute_values
@@ -169,5 +175,7 @@ def persist_attribute(conn, cur, subject_cohort, exposure, relation, feature_id,
         SET value = EXCLUDED.value, unit = EXCLUDED.unit,
             matched_feature_id = EXCLUDED.matched_feature_id,
             z_score = EXCLUDED.z_score, percentile = EXCLUDED.percentile, set_id = EXCLUDED.set_id
-    """, (exposure, metadata.iri, mean, sddev, set_id))
+        WHERE EXCLUDED.set_id IS NOT NULL OR exposure_result.set_id IS NULL
+    """, (exposure, metadata.iri, set_id is not None, mean, sddev,
+          set_id is not None and value_count > 1, set_id))
     cur.execute('DROP TABLE matched_attribute_values')

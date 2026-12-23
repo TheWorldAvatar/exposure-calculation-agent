@@ -1,6 +1,6 @@
 # functions that are shared between calculation types
-from collections import defaultdict
 from agent.calculation.calculation_input import CalculationInput
+from agent.calculation.errors import EmptyReferencePopulationError
 from shapely import wkt
 from shapely.ops import transform
 from pyproj import Transformer
@@ -9,7 +9,7 @@ from agent.utils.stack_configs import ONTOP_CLIENT
 from twa import agentlogging
 import re
 from agent.utils.postgis_client import postgis_client
-from psycopg2.extras import RealDictCursor, execute_values
+from psycopg2.extras import execute_values
 from agent.utils.stack_gateway import stack_clients_view
 from pathlib import Path
 from agent.utils.constants import EXPOSURE_RESULT
@@ -35,7 +35,8 @@ def ensure_exposure_result_tables(cur):
         exposure TEXT,
         calculation TEXT,
         mean double precision,
-        sddev double precision
+        sddev double precision,
+        CONSTRAINT exposure_result_set_exposure_calculation_key UNIQUE (exposure, calculation)
     );
 
     CREATE INDEX IF NOT EXISTS exposure_result_set_idx ON exposure_result_set(exposure, calculation);
@@ -66,8 +67,13 @@ def ensure_exposure_result_tables(cur):
 def instantiate_result_ontop(subject_to_value_dict: dict = None, calculation_input: CalculationInput = None,
                              *, trajectory_unit=None):
     is_trajectory = calculation_input.calculation_metadata.rdf_type in constants.TRAJECTORY_TYPES
-    if not is_trajectory and not subject_to_value_dict:
-        return
+    if not is_trajectory:
+        if calculation_input.publish_percentiles and not any(
+            result.value is not None for result in (subject_to_value_dict or {}).values()
+        ):
+            raise EmptyReferencePopulationError()
+        if not subject_to_value_dict:
+            return
 
     with postgis_client.connect() as conn:
         with conn.cursor() as cur:
@@ -81,8 +87,16 @@ def instantiate_result_ontop(subject_to_value_dict: dict = None, calculation_inp
                 mean = statistics.mean(values) if values else None
                 sddev = statistics.stdev(values) if len(values) >= 2 else None
 
-                set_id = _instantiate_result_set(
-                    calculation_input, subject_to_value_dict, mean, sddev, conn)
+                lock_result_pair(cur, calculation_input.exposure, calculation_input.calculation_metadata.iri)
+                set_id = None
+                if calculation_input.publish_percentiles and values:
+                    subjects = calculation_input.subject
+                    if isinstance(subjects, str):
+                        subjects = [subjects]
+                    if set(subjects) != subject_to_value_dict.keys():
+                        raise ValueError('Reference results do not cover the full subject query')
+                    set_id = replace_reference_set(cur, calculation_input.exposure,
+                                                   calculation_input.calculation_metadata.iri, mean, sddev)
 
                 insert_query = """
                     INSERT INTO exposure_result (subject, exposure, calculation, value, unit, z_score, percentile, set_id)
@@ -93,15 +107,18 @@ def instantiate_result_ontop(subject_to_value_dict: dict = None, calculation_inp
                                   z_score = EXCLUDED.z_score,
                                   percentile = EXCLUDED.percentile,
                                   set_id = EXCLUDED.set_id
+                    WHERE EXCLUDED.set_id IS NOT NULL OR exposure_result.set_id IS NULL
                 """
 
-                subject_to_z_score = _get_z_score(
-                    subject_to_result_dict=subject_to_value_dict, mean=mean, sddev=sddev)
-                subject_to_percentile = _get_percentile(subject_to_value_dict)
+                subject_to_z_score = {}
+                subject_to_percentile = {}
+                if set_id is not None and len(values) > 1:
+                    subject_to_z_score = _get_z_score(subject_to_value_dict, mean, sddev)
+                    subject_to_percentile = _get_percentile(subject_to_value_dict)
 
                 for subject, value in subject_to_value_dict.items():
                     data.append((subject, calculation_input.exposure,
-                                calculation_input.calculation_metadata.iri, value.value, value.unit, subject_to_z_score[subject], subject_to_percentile[subject], set_id))
+                                calculation_input.calculation_metadata.iri, value.value, value.unit, subject_to_z_score.get(subject), subject_to_percentile.get(subject), set_id))
             else:
                 # trajectory case, only one subject
                 unit = trajectory_unit
@@ -256,6 +273,8 @@ def get_iri_to_point_dict_4326(subject):
 def get_iri_to_buffer_dict(subject, distance: float):
     # returns buffers in 4326
     from agent.utils.kg_client import kg_client
+    if isinstance(subject, str):
+        subject = [subject]
 
     iri_to_buffer_dict = {}
     transformer = Transformer.from_crs(
@@ -340,100 +359,28 @@ def _get_percentile(subject_to_result_dict: dict):
     return percentile_dict
 
 
-def _instantiate_result_set(calculation_input: CalculationInput, subject_to_value_dict: dict, mean: float | None, sddev: float | None, conn):
-    # check if result set with this combination of subjects exist
-    query = """
-        SELECT id
-        FROM exposure_result_set
-        WHERE exposure = %(EXPOSURE_PLACEHOLDER)s
-        AND calculation = %(CALCULATION_PLACEHOLDER)s
-    """
-
-    replacements = {
-        'EXPOSURE_PLACEHOLDER': calculation_input.exposure,
-        'CALCULATION_PLACEHOLDER': calculation_input.calculation_metadata.iri
-    }
-
-    set_ids = []
-    with conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute(query, replacements)
-        if cur.description:
-            query_result = cur.fetchall()
-            for row in query_result:
-                set_ids.append(row['id'])
-
-    # existing set with this combo exist, but need to check if the subjects are identical as well
-    if len(set_ids) > 0:
-        query = """
-        SELECT subject, set_id
-        FROM exposure_result
-        WHERE set_id = ANY(%(SET_ID_PLACEHOLDER)s)
-        """
-
-        replacements = {'SET_ID_PLACEHOLDER': set_ids}
-        set_id_to_subjects = defaultdict(set)
-        with conn.cursor(cursor_factory=RealDictCursor) as cur:
-            cur.execute(query, replacements)
-            if cur.description:
-                query_result = cur.fetchall()
-                for row in query_result:
-                    subject = row['subject']
-                    set_id = row['set_id']
-                    set_id_to_subjects[set_id].add(subject)
-
-        # find set_id that contains all subjects
-        current_subject_set = set(subject_to_value_dict.keys())
-
-        set_id_to_use = None
-        for set_id in set_id_to_subjects:
-            if set_id_to_subjects[set_id] == current_subject_set:
-                set_id_to_use = set_id
-
-        if set_id_to_use is None:
-            set_id_to_use = _get_new_set_id(
-                calculation_input, mean, sddev, conn)
-        else:
-            _overwrite_result_id(set_id_to_use, mean, sddev, conn)
-
-    else:
-        set_id_to_use = _get_new_set_id(calculation_input, mean, sddev, conn)
-
-    return set_id_to_use
+def lock_result_pair(cur, exposure, calculation):
+    cur.execute('SELECT pg_advisory_xact_lock(hashtext(%s), hashtext(%s))', (exposure, calculation))
 
 
-def _get_new_set_id(calculation_input: CalculationInput, mean, sddev, conn):
-    # initialise a new result set
-    insert_query = """
+def replace_reference_set(cur, exposure, calculation, mean, sddev):
+    cur.execute("""
         INSERT INTO exposure_result_set (exposure, calculation, mean, sddev)
-        VALUES %s
-        RETURNING id;
-    """
-    data = [(calculation_input.exposure,
-            calculation_input.calculation_metadata.iri, mean, sddev)]
-    new_set_id = None
-    with conn.cursor(cursor_factory=RealDictCursor) as cur:
-        execute_values(cur, insert_query, data)
-        if cur.description:
-            query_result = cur.fetchall()
-            new_set_id = query_result[0]['id']
-
-    if new_set_id is not None:
-        return new_set_id
-    else:
-        raise Exception('set id was not initialised')
-
-
-def _overwrite_result_id(set_id, mean, sddev, conn):
-    insert_query = """
-    INSERT INTO exposure_result_set (id, mean, sddev)
-    VALUES %s
-    ON CONFLICT (id)
-    DO UPDATE SET mean = EXCLUDED.mean,
-                sddev = EXCLUDED.sddev
-    """
-    data = [(set_id, mean, sddev)]
-    with conn.cursor() as cur:
-        execute_values(cur, insert_query, data)
+        VALUES (%s, %s, %s, %s)
+        ON CONFLICT (exposure, calculation) DO UPDATE
+        SET mean = EXCLUDED.mean, sddev = EXCLUDED.sddev
+        RETURNING id
+    """, (exposure, calculation, mean, sddev))
+    set_id = cur.fetchone()[0]
+    cur.execute("""
+        UPDATE exposure_result SET set_id = NULL, percentile = NULL, z_score = NULL
+        WHERE set_id = %s
+    """, (set_id,))
+    cur.execute("SELECT to_regclass('exposure_correlation')")
+    if cur.fetchone()[0] is not None:
+        cur.execute('DELETE FROM exposure_correlation WHERE set_id1 = %s OR set_id2 = %s',
+                    (set_id, set_id))
+    return set_id
 
 
 def _chunk_list(values, chunk_size=10000):

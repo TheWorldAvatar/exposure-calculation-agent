@@ -1,5 +1,14 @@
 # Changelog
 
+## 2.9.0
+
+- Added `publish_percentiles` to single and bulk calculation triggers. It defaults to `false`, so trial runs preserve the published reference set and its statistics.
+- Publication requires the configured full-subject query. A successful publication reuses the reference set ID, refreshes membership and statistics, and invalidates stored correlations for that set.
+- A reference set with one usable value stores no percentile, z-score, or standard deviation. A publication request with zero usable values fails and preserves the existing reference set.
+- Fixed Raster area calculations submitted with a single subject IRI.
+- Existing installations must manually migrate duplicate result sets and add `UNIQUE (exposure, calculation)` to `exposure_result_set` before enabling publication. Fresh tables include the constraint.
+
+
 ## 2.8.0
 
 - Changed vector and raster trajectory calculations to sample exposure at the midpoint of each positive-duration GPS interval and weight it by the interval duration.
