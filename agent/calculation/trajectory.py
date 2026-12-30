@@ -5,6 +5,7 @@ from agent.objects.business_establishment import BusinessEstablishment
 from agent.objects.exposure_dataset import ExposureDataset, get_exposure_dataset
 from agent.objects.schedule import AdHocSchedule, RegularSchedule, SchedulePeriod
 from agent.utils import constants
+from agent.utils.coordination import RefreshRequired
 from agent.utils.ts_client import TimeSeriesClient
 from agent.calculation.calculation_input import CalculationInput
 from shapely.geometry import MultiPoint, Point
@@ -62,8 +63,12 @@ def _prepare_trajectory(calculation_input, *, timeline=False):
 
     logger.info('Querying time series')
     session_ids = [] if timeline else None
-    points, trip_list, java_time_list, timestamp_list, sources = _load_trajectories(
-        calculation_input.subject, lowerbound, upperbound, session_ids=session_ids)
+    if timeline and getattr(calculation_input, 'timeline_snapshot', None) is not None:
+        observations, session_ids = calculation_input.timeline_snapshot
+    else:
+        observations = _load_trajectories(
+            calculation_input.subject, lowerbound, upperbound, session_ids=session_ids)
+    points, trip_list, java_time_list, timestamp_list, sources = observations
 
     if len(points) == 0:
         logger.info('Trajectory time series is empty')
@@ -276,6 +281,7 @@ def _persist_results(calculation_input, trips, sources, native_times, *, unit=No
     if len(values) != len(sources) or len(values) != len(native_times):
         raise ValueError(
             'Exposure results and source observations are not aligned')
+    pending = []
     for subject in dict.fromkeys(sources):
         source_input = replace(calculation_input, subject=subject)
         result_iri = _get_exposure_result(source_input)
@@ -300,7 +306,10 @@ def _persist_results(calculation_input, trips, sources, native_times, *, unit=No
         result = ts_client.create_time_series(
             times=[native_times[i] for i in indices], data_iri_list=[result_iri],
             values=[[values[i] for i in indices]])
-        ts_client.add_time_series(result)
+        if getattr(calculation_input, 'timeline_snapshot', None) is None:
+            ts_client.add_time_series(result)
+        else:
+            pending.append((ts_client, result))
         if unit is not None:
             with postgis_client.connect() as conn:
                 with conn.cursor() as cur:
@@ -314,6 +323,20 @@ def _persist_results(calculation_input, trips, sources, native_times, *, unit=No
                         (unit, subject, source_input.exposure,
                          source_input.calculation_metadata.iri, unit),
                     )
+
+    if pending:
+        # A retry must never see only one device's share of a new window.
+        with pending[0][0].connect() as conn:
+            conn.setAutoCommit(False)
+            try:
+                for client, series in pending:
+                    client.tsclient.addTimeSeriesData(series, conn)
+                from agent.jobs.schedules import fence_publication
+                fence_publication(conn)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
 
 
 def _create_result_time_series(trips: list[Trip], result_iri: str, time_list, ts_client: TimeSeriesClient):
@@ -389,12 +412,14 @@ def _get_exposure_result(calculation_input: CalculationInput):
 
     try:
         query_result = kg_client.remote_store_client.executeQuery(query)
-    except:
+    except RefreshRequired:
+        raise
+    except Exception:
         logger.warning('Federated query failed, trying direct ontop query')
         query_result = kg_client.ontop_client.executeQuery(query)
 
     if query_result.isEmpty():
-        logger.info(query)
+        logger.debug(query)
         return None
     elif query_result.length() == 1:
         return query_result.getJSONObject(0).getString('result')

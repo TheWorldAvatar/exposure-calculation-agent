@@ -146,6 +146,43 @@ def calculate_exposure_for_timeline():
     return {'job_id': job_id, 'status': 'queued', 'status_url': status_url}, 202
 
 
+@trajectory_timeline_bp.route('/timeline/schedules', methods=['GET', 'POST'])
+@trajectory_timeline_bp.route('/timeline/schedules/<uuid:uid>', methods=['DELETE'])
+def timeline_schedules(uid=None):
+    from agent.jobs import schedules
+    try:
+        owner = get_authenticated_user_id(request.headers.get('Authorization'))
+    except AuthenticationError as ex:
+        return {'error': str(ex)}, 401, {'WWW-Authenticate': 'Bearer'}
+    if request.method == 'GET':
+        return schedules.list_schedules(owner)
+    if request.method == 'DELETE':
+        from agent.utils.coordination import TrajectoryBusy
+        try:
+            if schedules.remove(owner, uid):
+                return '', 204
+        except TrajectoryBusy:
+            return {'error': 'Trajectory is being processed. Retry deletion when processing finishes.'}, 409
+        return {'error': 'Schedule not found'}, 404
+
+    data = request.get_json(silent=True)
+    keys = {'rdf_type', 'distance', 'dataset_iri', 'dataset_filter'}
+    if request.args or not isinstance(data, dict) or data.keys() - keys:
+        return {'error': 'Send only calculation settings as JSON, without bounds or user ID'}, 400
+    if (not isinstance(data.get('dataset_filter', {}), dict)
+            or not isinstance(data.get('rdf_type'), str)
+            or not isinstance(data.get('dataset_iri'), str)
+            or isinstance(data.get('distance'), bool)):
+        return {'error': 'Invalid calculation settings'}, 400
+    try:
+        data['dataset_filter'] = json.dumps(data.get('dataset_filter', {}), allow_nan=False)
+        kind, dataset, distance, _, filters = parse_settings(data)
+    except (ValueError, OverflowError) as exc:
+        return {'error': str(exc)}, 400
+    return schedules.register(owner, dict(rdf_type=kind, distance=distance,
+                                          dataset_iri=dataset, dataset_filter=filters))
+
+
 @trajectory_timeline_bp.route('/jobs/active', methods=['GET'])
 def active_jobs():
     try:

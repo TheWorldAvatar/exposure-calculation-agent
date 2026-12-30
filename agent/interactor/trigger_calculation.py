@@ -2,6 +2,7 @@ from flask import Blueprint, request
 from itertools import product
 from twa import agentlogging
 from agent.calculation.api import do_calculation
+from agent.calculation.errors import check_calculation_cancelled
 from agent.interactor.initialise_calculation import initialise_calculation
 from agent.objects.calculation_metadata import CalculationMetadata
 import agent.utils.constants as constants
@@ -76,6 +77,14 @@ def calculation_job_status(job_id):
         if public.get(key) is not None:
             public[key] = public[key].isoformat()
     return public
+
+
+@trigger_calculation_bp.route('/jobs/<uuid:job_id>/cancel', methods=['POST'])
+def cancel_calculation(job_id):
+    status = jobs.cancel_calculation(job_id)
+    if status is None:
+        return {'error': 'Job not found'}, 404
+    return calculation_job_status(job_id)
 
 
 def matched_bulk_metadata(inputs):
@@ -184,6 +193,7 @@ def run_bulk_calculation(inputs):
         for distance in distances:
             for dataset_filter in dataset_filters:
                 for column_name in column_names:
+                    check_calculation_cancelled()
                     # this will initialise a calculation if it does not exist and return the instantiated iri, or return an existing iri
                     calculation_iri = initialise_calculation(CalculationMetadata(
                         rdf_type=rdf_type, distance=distance, upperbound=upperbound, lowerbound=lowerbound, dataset_filter=dataset_filter, column_name=column_name))

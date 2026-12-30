@@ -40,7 +40,8 @@ function_map = {
 CALCULATE_ROUTE = '/calculate_exposure'
 
 
-def do_calculation(subject, calculation, exposure, *, timeline=False, publish_percentiles=False):
+def do_calculation(subject, calculation, exposure, *, timeline=False, publish_percentiles=False,
+                   bounds=None, scheduled=False):
     calculation_metadata = get_calculation_metadata(calculation)
 
     calculation_input = CalculationInput(
@@ -51,7 +52,8 @@ def do_calculation(subject, calculation, exposure, *, timeline=False, publish_pe
     if timeline:
         if calculation_metadata.rdf_type not in constants.TRAJECTORY_TYPES:
             raise ValueError('Timeline processing requires a trajectory calculation')
-        return trajectory(calculation_input, timeline=True)
+        from agent.calculation.timeline_windows import calculate_windows
+        return calculate_windows(calculation_input, bounds or {}, scheduled)
     return function_map[calculation_metadata.rdf_type](calculation_input)
 
 

@@ -11,6 +11,7 @@ import re
 from agent.utils.postgis_client import postgis_client
 from psycopg2.extras import execute_values
 from agent.utils.stack_gateway import stack_clients_view
+from agent.utils.store_retry import refresh_outgoing
 from pathlib import Path
 from agent.utils.constants import EXPOSURE_RESULT
 import json
@@ -167,11 +168,7 @@ def _upload_ontop_mapping():
         # Give Ontop some time to sort itself out.
         # It will not be ready immediately to take queries!
         time.sleep(30)
-        # The following is essential. Otherwise the outgoing federation
-        # will return nothing, or random garbage...
-        of_rep_id = stack_clients_view.Rdf4jService.OUT_STACK_REPO_ID
-        logger.info(f"Refreshing outgoing federation ('{of_rep_id}') cache...")
-        stack_clients_view.Rdf4jClient.getInstance().refreshRepositoryCache(of_rep_id)
+        refresh_outgoing(explicit=True)
         time.sleep(5)
 
 

@@ -35,6 +35,11 @@ class TimeSeriesClient:
         conn = None
         try:
             conn = self.rdb_remote_client.getConnection()
+            statement = conn.createStatement()
+            try:
+                statement.execute("SET idle_in_transaction_session_timeout = '5min'")
+            finally:
+                statement.close()
             yield conn
         finally:
             if conn is not None:

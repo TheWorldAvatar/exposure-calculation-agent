@@ -16,6 +16,7 @@ class JobStore:
         self._jobs = {}
         self._pending = deque()
         self._running_owners = set()
+        self._worker_jobs = {}
         self._lock = threading.RLock()
 
     def enqueue(self, payload, owner_id=None):
@@ -24,6 +25,7 @@ class JobStore:
             self._jobs[job_id] = {
                 'id': job_id, 'owner_id': owner_id, 'payload': deepcopy(payload),
                 'status': 'queued', 'stage': 'queued', 'result': None, 'error': None,
+                'cancel_requested': False,
                 'worker_id': None, 'created_at': now(), 'started_at': None,
                 'finished_at': None, 'heartbeat_at': None,
             }
@@ -46,6 +48,22 @@ class JobStore:
                 and job['status'] in ('queued', 'running')
             ])
 
+    def cancel_calculation(self, job_id):
+        with self._lock:
+            job = self._jobs.get(str(job_id))
+            if (not job or job['owner_id'] is not None or
+                    job['payload'].get('kind') not in ('trigger_single', 'trigger_bulk')):
+                return None
+            if job['status'] == 'queued':
+                self._pending.remove(job['id'])
+                job.update(status='cancelled', stage='cancelled', finished_at=now())
+            elif job['status'] == 'running':
+                job['cancel_requested'] = True
+            return job['status']
+
+    def finish_cancelled(self, job_id, worker_id):
+        self._change(job_id, worker_id, status='cancelled', stage='cancelled', finished_at=now())
+
     def claim(self, worker_id):
         with self._lock:
             for index, job_id in enumerate(self._pending):
@@ -54,12 +72,20 @@ class JobStore:
                 if owner_id in self._running_owners:
                     continue
                 del self._pending[index]
+                self._worker_jobs[str(worker_id)] = job_id
                 job.update(status='running', stage='starting', worker_id=str(worker_id),
                            started_at=now(), heartbeat_at=now())
                 if owner_id is not None:
                     self._running_owners.add(owner_id)
                 return deepcopy({k: job[k] for k in ('id', 'owner_id', 'payload')})
             return None
+
+    def abandon_worker(self, worker_id):
+        # Supervisor calls only after the child has exited.
+        with self._lock:
+            job_id = self._worker_jobs.get(worker_id)
+            if job_id:
+                self.finish(job_id, worker_id, error="Worker exited")
 
     def heartbeat(self, job_id, worker_id):
         self._change(job_id, worker_id, heartbeat_at=now())
@@ -79,8 +105,12 @@ class JobStore:
             job = self._jobs.get(str(job_id))
             if job and job['status'] == 'running' and job['worker_id'] == str(worker_id):
                 job.update(changes)
-                if job['status'] in ('succeeded', 'failed'):
+                if job['status'] in ('succeeded', 'failed', 'cancelled'):
+                    self._worker_jobs.pop(str(worker_id), None)
                     self._running_owners.discard(job['owner_id'])
+                    if job['payload'].get('kind') == 'timeline_schedule':
+                        # Durable check status lives on the schedule.
+                        del self._jobs[job_id]
 
 
 _store = JobStore()
@@ -134,6 +164,12 @@ class QueueClient:
 
     def active_for_owner(self, owner_id):
         return self._store().active_for_owner(owner_id)
+
+    def cancel_calculation(self, job_id):
+        return self._store().cancel_calculation(job_id)
+
+    def finish_cancelled(self, job_id, worker_id):
+        self._store().finish_cancelled(job_id, worker_id)
 
     def claim(self, worker_id):
         return self._store().claim(worker_id)

@@ -4,26 +4,75 @@ import re
 import threading
 import time
 
+from agent.calculation.errors import (
+    CalculationCancelled,
+    cancellation_requested,
+    check_calculation_cancelled,
+)
 from agent.utils.query_ranges import is_range_failure
+from agent.utils.coordination import defer_if_locked
+from agent.utils.refresh_client import refresh_client
+
+
+def _wait_before_retry(delay):
+    if cancellation_requested.get() is None:
+        time.sleep(delay)
+        return
+    deadline = time.monotonic() + delay
+    while (remaining := deadline - time.monotonic()) > 0:
+        check_calculation_cancelled()
+        time.sleep(min(remaining, 0.25))
 
 _log = logging.getLogger(__name__)
 _lock = threading.Lock()
 _last_refresh = None
 
+# Shared with TripAgent and ExposureFeatureInfoAgent in the same PostGIS database.
+_REFRESH_KEY = "hashtextextended('timeline:rdf4j-federation-refresh', 0)"
 
-def refresh_outgoing():
+
+def _refresh_federations(cur, gateway):
+    cur.execute(f"SELECT pg_try_advisory_lock({_REFRESH_KEY})")
+    if not cur.fetchone()[0]:
+        # Another agent owns this refresh. Let the caller retry its query.
+        return
+    _log.warning("Refreshing RDF4J incoming and outgoing federations")
+    started = time.monotonic()
+    with refresh_client(gateway) as java:
+        client = java("com.cmclinnovations.stack.clients.rdf4j.Rdf4jClient").getInstance()
+        service = java("com.cmclinnovations.stack.services.Rdf4jService")
+        client.refreshRepositoryCache(service.IN_STACK_REPO_ID)
+        client.refreshRepositoryCache(service.OUT_STACK_REPO_ID)
+    _log.info("Federations refreshed in %.2fs", time.monotonic() - started)
+
+
+def refresh_outgoing(*, explicit=False):
+    """Explicit mapping and export refreshes bypass the retry cooldown and propagate errors."""
     global _last_refresh
-    with _lock:
-        if _last_refresh is not None and time.monotonic() - _last_refresh < 60:
+    defer_if_locked(explicit)
+    if not _lock.acquire(blocking=False):
+        if explicit:
+            raise TimeoutError("Local refresh still active")
+        return
+    try:
+        if not explicit and _last_refresh is not None and time.monotonic() - _last_refresh < 60:
             return
         try:
-            from agent.utils.stack_gateway import stack_clients_view as view
-            _log.warning("Refreshing outgoing RDF4J repository before retry")
-            view.Rdf4jClient.getInstance().refreshRepositoryCache(view.Rdf4jService.OUT_STACK_REPO_ID)
+            from agent.utils.postgis_client import postgis_client
+            from agent.utils.stack_gateway import stackClientsGw
+            # Close the dedicated session on either path, releasing its lock.
+            with postgis_client.connect(autocommit=True) as conn, conn.cursor() as cur:
+                _refresh_federations(cur, stackClientsGw.gateway)
+        except CalculationCancelled:
+            raise
         except Exception:
-            _log.exception("Outgoing cache refresh failed, continuing query recovery")
+            if explicit:
+                raise
+            _log.exception("RDF4J federation refresh failed, continuing query recovery")
         finally:
             _last_refresh = time.monotonic()
+    finally:
+        _lock.release()
 
 
 def _transient(error):
@@ -42,21 +91,29 @@ class RetryRemoteStoreClient:
 
     def executeQuery(self, query, *, split_on_failure=False, required=False):
         for attempt in range(1, self.max_retries + 1):
-            recover = self.outgoing and attempt == 1 and attempt < self.max_retries
+            check_calculation_cancelled()
+            recover = self.outgoing and attempt == 2 and attempt < self.max_retries
             try:
                 rows = self.java_client.executeQuery(query)
+            except CalculationCancelled:
+                raise
             except Exception as error:
+                check_calculation_cancelled()
                 if recover and _transient(error):
                     _log.warning("Outgoing query failed (%s)", type(error).__name__)
                     refresh_outgoing()
-                elif split_on_failure and is_range_failure(error):
+                elif split_on_failure and is_range_failure(error) and (not self.outgoing or attempt > 1):
                     raise
                 if attempt == self.max_retries:
                     raise
                 _log.warning("Retrying SPARQL query after attempt %d", attempt)
-                time.sleep(self.delay)
+                _wait_before_retry(self.delay)
                 continue
-            if recover and required and rows.isEmpty():
+            check_calculation_cancelled()
+            if self.outgoing and required and attempt < self.max_retries and rows.isEmpty():
+                if not recover:
+                    _wait_before_retry(min(0.25, self.delay))
+                    continue
                 _log.warning("Missing mandatory outgoing metadata")
                 refresh_outgoing()
                 continue

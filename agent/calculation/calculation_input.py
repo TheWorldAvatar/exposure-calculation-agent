@@ -8,3 +8,4 @@ class CalculationInput:
     exposure: str
     calculation_metadata: CalculationMetadata
     publish_percentiles: bool = False
+    timeline_snapshot: tuple | None = None

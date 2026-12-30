@@ -19,7 +19,7 @@ from datetime import datetime
 from agent.utils.postgis_client import postgis_client
 from psycopg2.extras import RealDictCursor
 
-from agent.utils.stack_gateway import stack_clients_view
+from agent.utils.store_retry import refresh_outgoing
 
 logger = agentlogging.get_logger('dev')
 
@@ -173,12 +173,8 @@ def trajectory():
     include_lat_lng = request.args.get('include_lat_lng', 'true')
     refresh_of_cache = request.args.get('refresh_of_cache', 'false')
 
-    # If requested, refresh the cache of the outgoing federation
-    # before querying it.
     if refresh_of_cache.lower() == 'true':
-        of_rep_id = stack_clients_view.Rdf4jService.OUT_STACK_REPO_ID
-        logger.info(f"Refreshing outgoing federation ('{of_rep_id}') cache...")
-        stack_clients_view.Rdf4jClient.getInstance().refreshRepositoryCache(of_rep_id)
+        refresh_outgoing(explicit=True)
 
     data_iri_list_to_query = [subject]
     if trip_iri is not None:

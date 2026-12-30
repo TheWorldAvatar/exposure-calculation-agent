@@ -1,4 +1,5 @@
 from agent.calculation.calculation_input import CalculationInput
+from agent.calculation.errors import check_calculation_cancelled
 from agent.calculation.shared_utils import get_iri_to_buffer_dict, instantiate_result_ontop
 from agent.objects.exposure_dataset import get_exposure_dataset
 from agent.utils import constants
@@ -40,7 +41,10 @@ def raster_area(calculation_input: CalculationInput):
     with postgis_client.connect() as conn:
         with conn.cursor(cursor_factory=RealDictCursor) as cur:
             # get clipped pixels
-            for iri, buffer in tqdm(iri_to_buffer_dict.items(), mininterval=60, ncols=80, file=sys.stdout):
+            points = tqdm(iri_to_buffer_dict.items(), mininterval=60, ncols=80, file=sys.stdout)
+            for index, (iri, buffer) in enumerate(points):
+                if index % 25 == 0:
+                    check_calculation_cancelled()
                 params['GEOMETRY_PLACEHOLDER'] = buffer.wkt
 
                 cur.execute(raster_area_sql, params)
